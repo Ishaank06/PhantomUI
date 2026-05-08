@@ -1,36 +1,62 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# 👻 Phantom UI
 
-## Getting Started
+**A Next.js "Gesture OS" Web Portal**
 
-First, run the development server:
+Phantom UI is a high-performance, standalone Next.js web application that transforms your device into a fully functional "Gesture OS". By utilizing advanced computer vision via MediaPipe, it enables seamless, hands-free interaction through persistent, global gesture tracking.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+---
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## 🚀 Features
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+- **Global Gesture Tracking**: Powered by MediaPipe Vision, translating hand movements into fluid UI controls.
+- **Integrated Mini-Apps**: Navigate seamlessly between native applications, including:
+  - 📺 **YouTube Player**: Control playback, volume, and navigation with gestures.
+  - 🎬 **Local Video Player**: Interact with local media files completely hands-free.
+  - 📄 **Text Viewer**: Scroll and read documents effortlessly without touching your device.
+- **Smooth & Responsive**: Utilizes Kalman filtering for precise motion tracking and Framer Motion for beautiful, fluid UI animations.
+- **Standalone Architecture**: Fully transitioned from a restricted Chrome extension to a secure, globally accessible Next.js web environment.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## 🛠️ Technology Stack
 
-## Learn More
+- **Core Framework**: [Next.js](https://nextjs.org/) (App Router)
+- **UI & Animations**: [React](https://react.dev/), [Tailwind CSS v4](https://tailwindcss.com/), [Framer Motion](https://www.framer.com/motion/), [Lucide React](https://lucide.dev/)
+- **Computer Vision Engine**: [@mediapipe/tasks-vision](https://developers.google.com/mediapipe)
+- **Tracking Algorithm**: [kalmanjs](https://github.com/wouterbulten/kalmanjs)
 
-To learn more about Next.js, take a look at the following resources:
+## 📦 Getting Started
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+### Prerequisites
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Make sure you have Node.js and npm installed on your local machine.
 
-## Deploy on Vercel
+### Installation
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+1. Clone the repository:
+   ```bash
+   git clone https://github.com/shiven9500/phantom-ui.git
+   cd phantom-ui
+   ```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+2. Install dependencies:
+   ```bash
+   npm install
+   ```
+
+3. Run the development server:
+   ```bash
+   npm run dev
+   ```
+
+4. Open [http://localhost:3000](http://localhost:3000) with your browser to experience the Gesture OS.
+
+## 💡 Usage
+
+Once the application is running, ensure you grant the necessary camera permissions. Hold your hand in view of the webcam, follow the on-screen calibration instructions, and start navigating the interface natively.
+
+## 🤝 Contributing
+
+Contributions, issues, and feature requests are welcome! Feel free to check the [issues page](https://github.com/shiven9500/phantom-ui/issues).
+
+## 📄 License
+
+This project is licensed under the MIT License.

@@ -1,162 +1,365 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
-import { FilesetResolver, HandLandmarker } from "@mediapipe/tasks-vision";
-import { detectGesture, Gesture } from "@/lib/gestureEngine";
+import React, { useEffect, useRef, useState, useCallback } from "react";
+import {
+  FilesetResolver,
+  GestureRecognizer,
+} from "@mediapipe/tasks-vision";
+import { GestureStateMachine } from "@/lib/gestureStateMachine";
+import { LandmarkSmoother } from "@/lib/landmarkSmoother";
+import { classifyCustomGesture } from "@/lib/customGestures";
+import { checkLighting } from "@/lib/lightingCheck";
 
-interface HandTrackerProps {
-  onGesture: (gesture: Gesture, landmarks: any[]) => void;
-  isActive: boolean;
+export interface GestureDetection {
+  gestureName: string | null;
+  confidence: number;
+  landmarks: { x: number; y: number; z: number }[];
 }
 
-export const HandTracker: React.FC<HandTrackerProps> = ({ onGesture, isActive }) => {
+interface HandTrackerProps {
+  onGesture: (detection: GestureDetection) => void;
+  isActive: boolean;
+  showSkeleton?: boolean;
+  showLightingWarning?: boolean;
+  compact?: boolean;
+}
+
+export const HandTracker: React.FC<HandTrackerProps> = ({
+  onGesture,
+  isActive,
+  showSkeleton = true,
+  showLightingWarning = true,
+  compact = false,
+}) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [landmarker, setLandmarker] = useState<HandLandmarker | null>(null);
+  const [recognizer, setRecognizer] = useState<GestureRecognizer | null>(null);
+  const [modelStatus, setModelStatus] = useState<
+    "loading" | "ready" | "error"
+  >("loading");
+  const [lighting, setLighting] = useState<"good" | "low" | "unknown">(
+    "unknown"
+  );
 
-  // Use refs for props that change frequently to prevent useEffect re-running
+  // Stable refs for frequently changing values
   const latestOnGesture = useRef(onGesture);
   const latestIsActive = useRef(isActive);
-
   useEffect(() => {
     latestOnGesture.current = onGesture;
     latestIsActive.current = isActive;
   }, [onGesture, isActive]);
 
-  // 1. Initialize Landmarker ONCE
-  useEffect(() => {
-    let active = true;
-    const initializeTracker = async () => {
-      const vision = await FilesetResolver.forVisionTasks(
-        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
-      );
-      
-      const handLandmarker = await HandLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
-          delegate: "GPU"
-        },
-        runningMode: "VIDEO",
-        numHands: 1
-      });
-      if (active) setLandmarker(handLandmarker);
-    };
+  // Smoother + state machine refs (persist across renders)
+  const smootherRef = useRef(new LandmarkSmoother());
+  const stateMachineRef = useRef<GestureStateMachine | null>(null);
 
-    initializeTracker();
-    return () => { active = false; };
+  // Initialize state machine
+  useEffect(() => {
+    stateMachineRef.current = new GestureStateMachine(4, () => {
+      // State changes handled via push results in detection loop
+    });
+    return () => {
+      stateMachineRef.current?.reset();
+    };
   }, []);
 
-  // 2. Handle Webcam and Prediction Loop
+  // 1. Initialize GestureRecognizer ONCE
   useEffect(() => {
-    let animationFrameId: number;
-    let lastVideoTime = -1;
+    let active = true;
+    const initializeRecognizer = async () => {
+      try {
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+        );
 
-    const startWebcam = async () => {
-      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-        try {
-          const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-          if (videoRef.current) {
-            videoRef.current.srcObject = stream;
+        const gestureRecognizer = await GestureRecognizer.createFromOptions(
+          vision,
+          {
+            baseOptions: {
+              modelAssetPath:
+                "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task",
+              delegate: "GPU",
+            },
+            runningMode: "VIDEO",
+            numHands: 2,
+            minHandDetectionConfidence: 0.7,
+            minHandPresenceConfidence: 0.7,
+            minTrackingConfidence: 0.6,
           }
-        } catch (err) {
-          console.error("Webcam error:", err);
+        );
+
+        if (active) {
+          setRecognizer(gestureRecognizer);
+          setModelStatus("ready");
         }
+      } catch (err) {
+        console.error("[HandTracker] Model init failed:", err);
+        if (active) setModelStatus("error");
       }
     };
 
-    const predictWebcam = () => {
+    initializeRecognizer();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // 2. Camera + Detection Loop
+  useEffect(() => {
+    let animationFrameId: number;
+    let isDetecting = false;
+    let lastDetectionTime = 0;
+    let lightingCheckCount = 0;
+    const DETECTION_INTERVAL_MS = 1000 / 24; // 24fps
+
+    const startWebcam = async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30, min: 24 },
+            facingMode: "user",
+            aspectRatio: { ideal: 16 / 9 },
+          },
+        });
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+        }
+      } catch (err) {
+        if (err instanceof DOMException) {
+          if (err.name === "NotAllowedError") {
+            console.error("[HandTracker] Camera access denied");
+          } else if (err.name === "NotFoundError") {
+            console.error("[HandTracker] No camera found");
+          }
+        }
+        console.error("[HandTracker] Webcam error:", err);
+      }
+    };
+
+    const detectFrame = (timestamp: number) => {
       const video = videoRef.current;
-      if (video && landmarker && video.currentTime !== lastVideoTime && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-        lastVideoTime = video.currentTime;
-        
+
+      // 24fps throttle
+      if (timestamp - lastDetectionTime < DETECTION_INTERVAL_MS) {
+        animationFrameId = requestAnimationFrame(detectFrame);
+        return;
+      }
+
+      if (
+        !isDetecting &&
+        video &&
+        recognizer &&
+        video.readyState >= 2 &&
+        video.videoWidth > 0 &&
+        video.videoHeight > 0
+      ) {
+        isDetecting = true;
+        lastDetectionTime = timestamp;
+
         try {
-          const results = landmarker.detectForVideo(video, performance.now());
+          const results = recognizer.recognizeForVideo(
+            video,
+            performance.now()
+          );
+
           const canvas = canvasRef.current;
           const ctx = canvas?.getContext("2d");
 
           if (canvas && ctx) {
             ctx.clearRect(0, 0, canvas.width, canvas.height);
+
             if (results.landmarks && results.landmarks.length > 0) {
-              const landmarks = results.landmarks[0]; // first hand
-              
-              // Draw Hand points only if active, or just always draw them so user knows it's tracking
-              ctx.fillStyle = latestIsActive.current ? "#00f3ff" : "#555";
-              ctx.strokeStyle = latestIsActive.current ? "#00f3ff" : "#555";
-              ctx.lineWidth = 2;
-              
-              for (const landmark of landmarks) {
-                ctx.beginPath();
-                ctx.arc(landmark.x * canvas.width, landmark.y * canvas.height, 4, 0, 2 * Math.PI);
-                ctx.fill();
+              // Smooth landmarks with Kalman filter
+              const rawLandmarks = results.landmarks[0];
+              const smoothed = smootherRef.current.smooth(
+                rawLandmarks.map((lm) => ({
+                  x: lm.x,
+                  y: lm.y,
+                  z: lm.z,
+                }))
+              );
+
+              // Draw skeleton if enabled
+              if (showSkeleton) {
+                drawSkeleton(ctx, smoothed, canvas.width, canvas.height);
               }
 
-              // Connect lines
-              const connections = [
-                [0,1],[1,2],[2,3],[3,4], // Thumb
-                [0,5],[5,6],[6,7],[7,8], // Index
-                [5,9],[9,10],[10,11],[11,12], // Middle
-                [9,13],[13,14],[14,15],[15,16], // Ring
-                [13,17],[17,18],[18,19],[19,20], // Pinky
-                [0,17] // Palm
-              ];
-              
-              for (const [start, end] of connections) {
-                const p1 = landmarks[start];
-                const p2 = landmarks[end];
-                ctx.beginPath();
-                ctx.moveTo(p1.x * canvas.width, p1.y * canvas.height);
-                ctx.lineTo(p2.x * canvas.width, p2.y * canvas.height);
-                ctx.stroke();
+              // Determine gesture: prefer MediaPipe built-in, fall back to custom
+              let gestureName: string | null = null;
+              let confidence = 0;
+
+              if (
+                results.gestures &&
+                results.gestures.length > 0 &&
+                results.gestures[0].length > 0
+              ) {
+                const best = results.gestures[0][0];
+                if (
+                  best.score > 0.5 &&
+                  best.categoryName !== "None"
+                ) {
+                  gestureName = best.categoryName;
+                  confidence = best.score;
+                }
               }
 
-              const gesture = detectGesture(landmarks);
-              latestOnGesture.current(gesture, landmarks);
+              if (!gestureName) {
+                gestureName = classifyCustomGesture(smoothed);
+                confidence = gestureName ? 0.75 : 0;
+              }
+
+              // Push through state machine for temporal smoothing
+              stateMachineRef.current?.push(gestureName);
+
+              latestOnGesture.current({
+                gestureName:
+                  stateMachineRef.current?.getCurrent() ?? null,
+                confidence,
+                landmarks: smoothed,
+              });
             } else {
-              latestOnGesture.current("None", []);
+              stateMachineRef.current?.push(null);
+              latestOnGesture.current({
+                gestureName: null,
+                confidence: 0,
+                landmarks: [],
+              });
+            }
+
+            // Periodic lighting check (~every 2s)
+            lightingCheckCount++;
+            if (
+              lightingCheckCount >= 48 &&
+              showLightingWarning &&
+              video
+            ) {
+              lightingCheckCount = 0;
+              setLighting(checkLighting(video));
             }
           }
         } catch (e) {
-          console.error("Detection error", e);
+          console.error("[HandTracker] Detection error:", e);
+        } finally {
+          isDetecting = false;
         }
       }
-      animationFrameId = requestAnimationFrame(predictWebcam);
+
+      animationFrameId = requestAnimationFrame(detectFrame);
     };
 
-    if (landmarker) {
+    if (recognizer) {
       startWebcam().then(() => {
         if (videoRef.current) {
-          videoRef.current.addEventListener("loadeddata", predictWebcam);
+          videoRef.current.addEventListener("loadeddata", () => {
+            animationFrameId = requestAnimationFrame(detectFrame);
+          });
         }
       });
     }
 
     return () => {
       cancelAnimationFrame(animationFrameId);
-      if (videoRef.current) {
-        videoRef.current.removeEventListener("loadeddata", predictWebcam);
-      }
-      // ONLY stop the webcam when the component unmounts entirely
       if (videoRef.current && videoRef.current.srcObject) {
         const stream = videoRef.current.srcObject as MediaStream;
-        stream.getTracks().forEach(track => track.stop());
+        stream.getTracks().forEach((track) => track.stop());
       }
     };
-  }, [landmarker]); // <-- ONLY depend on landmarker here!
+  }, [recognizer, showSkeleton, showLightingWarning]);
+
+  const drawSkeleton = useCallback(
+    (
+      ctx: CanvasRenderingContext2D,
+      landmarks: { x: number; y: number; z: number }[],
+      w: number,
+      h: number
+    ) => {
+      const connections = [
+        [0, 1], [1, 2], [2, 3], [3, 4], // Thumb
+        [0, 5], [5, 6], [6, 7], [7, 8], // Index
+        [5, 9], [9, 10], [10, 11], [11, 12], // Middle
+        [9, 13], [13, 14], [14, 15], [15, 16], // Ring
+        [13, 17], [17, 18], [18, 19], [19, 20], // Pinky
+        [0, 17], // Palm
+      ];
+
+      const activeColor = latestIsActive.current;
+
+      ctx.strokeStyle = activeColor ? "#6366f1" : "#4b5563";
+      ctx.lineWidth = 2;
+      for (const [s, e] of connections) {
+        ctx.beginPath();
+        ctx.moveTo(landmarks[s].x * w, landmarks[s].y * h);
+        ctx.lineTo(landmarks[e].x * w, landmarks[e].y * h);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = activeColor ? "#a5b4fc" : "#6b7280";
+      for (const lm of landmarks) {
+        ctx.beginPath();
+        ctx.arc(lm.x * w, lm.y * h, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    },
+    []
+  );
+
+  const containerSize = compact
+    ? "w-[280px] h-[160px]"
+    : "w-full max-w-[640px] aspect-video";
 
   return (
-    <div className="relative w-[320px] h-[240px] rounded-lg overflow-hidden neon-border shadow-[0_0_15px_#00f3ff]">
-      <video
-        ref={videoRef}
-        autoPlay
-        playsInline
-        className="absolute top-0 left-0 w-full h-full object-cover transform -scale-x-100"
-      />
-      <canvas
-        ref={canvasRef}
-        width={320}
-        height={240}
-        className="absolute top-0 left-0 w-full h-full z-10 transform -scale-x-100"
-      />
+    <div className="relative">
+      <div
+        className={`relative ${containerSize} rounded-xl overflow-hidden border border-white/[0.06] 
+        shadow-[0_0_30px_rgba(99,102,241,0.08)]`}
+      >
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          className="absolute inset-0 w-full h-full object-cover transform -scale-x-100"
+        />
+        <canvas
+          ref={canvasRef}
+          width={compact ? 280 : 640}
+          height={compact ? 160 : 360}
+          className="absolute inset-0 w-full h-full z-10 transform -scale-x-100"
+        />
+
+        {/* Scanline effect */}
+        <div className="absolute inset-0 bg-[linear-gradient(rgba(99,102,241,0.03)_50%,transparent_50%)] bg-[length:100%_4px] pointer-events-none opacity-30 z-20" />
+
+        {/* Status badge */}
+        <div className="absolute top-3 left-3 z-30">
+          <div
+            className={`px-2.5 py-1 rounded-full text-[9px] font-bold uppercase tracking-wider backdrop-blur-md 
+            ${
+              modelStatus === "ready"
+                ? "bg-green-500/10 text-green-400 border border-green-500/20"
+                : modelStatus === "error"
+                  ? "bg-red-500/10 text-red-400 border border-red-500/20"
+                  : "bg-yellow-500/10 text-yellow-400 border border-yellow-500/20"
+            }`}
+          >
+            {modelStatus === "ready"
+              ? "● Live"
+              : modelStatus === "error"
+                ? "✕ Error"
+                : "◌ Loading…"}
+          </div>
+        </div>
+      </div>
+
+      {/* Lighting warning */}
+      {showLightingWarning && lighting === "low" && (
+        <div className="mt-3 px-4 py-2.5 rounded-lg bg-amber-500/[0.06] border border-amber-500/[0.12] text-[11px] text-amber-400 font-medium">
+          ⚠️ Low lighting detected — gesture detection may be less
+          accurate
+        </div>
+      )}
     </div>
   );
 };
